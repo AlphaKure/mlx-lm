@@ -41,29 +41,16 @@ resource.setrlimit(resource.RLIMIT_NOFILE, (2048, 4096))
 from mlx.utils import tree_flatten, tree_map, tree_reduce, tree_unflatten
 
 # Local imports
+from mlx_lm import models
+
+# Re-exported: code outside mlx-lm imports them from here.
+from mlx_lm.models import MODEL_ARCHITECTURE_REMAPPING, MODEL_REMAPPING  # noqa: F401
+from mlx_lm.plugins.discovery import MODELS
+
 from .tokenizer_utils import TokenizerWrapper
 from .tokenizer_utils import load as _load_tokenizer
 
 # Constants
-MODEL_REMAPPING = {
-    "mistral": "llama",
-    "llava": "mistral3",
-    "phi-msft": "phixtral",
-    "falcon_mamba": "mamba",
-    "joyai_llm_flash": "deepseek_v3",
-    "kimi_k2": "deepseek_v3",
-    "qwen2_5_vl": "qwen2_vl",
-    "minimax_m2": "minimax",
-    "iquestcoder": "llama",
-    "xverse": "llama",
-    "gemma4_unified": "gemma4",  # encoder-free multimodal variant; vision/audio weights stripped by sanitize()
-    "deepseek_v41_text": "deepseek_v41",
-}
-
-MODEL_ARCHITECTURE_REMAPPING = {
-    ("bailing_hybrid", "BailingMoeV3ForCausalLM"): "bailing_moe_v3",
-}
-
 MAX_FILE_SIZE_GB = 5
 
 
@@ -207,24 +194,8 @@ def _get_classes(config: dict):
     Returns:
         A tuple containing the Model class and the ModelArgs class.
     """
-    model_type = config["model_type"]
-    architectures = config.get("architectures") or ()
-    if isinstance(architectures, str):
-        architectures = (architectures,)
-    for architecture in architectures:
-        remapped = MODEL_ARCHITECTURE_REMAPPING.get((model_type, architecture))
-        if remapped is not None:
-            model_type = remapped
-            break
-    else:
-        model_type = MODEL_REMAPPING.get(model_type, model_type)
-    try:
-        arch = importlib.import_module(f"mlx_lm.models.{model_type}")
-    except ImportError as e:
-        msg = f"Model type {model_type} not supported."
-        raise ValueError(msg) from e
-
-    return arch.Model, arch.ModelArgs
+    model = MODELS.load(models.model_package(config))
+    return model, model.model_args
 
 
 def get_total_parameters(model):
@@ -522,7 +493,7 @@ def load_model(
         # Handle legacy quantization config
         quant_method = quantization_config["quant_method"]
         if quant_method == "bitnet":
-            from .models.bitlinear_layers import bitnet_quantize
+            from mlx_lm.layers.common import bitnet_quantize
 
             model = bitnet_quantize(model, quantization_config)
         elif quant_method == "mxfp4":
@@ -553,11 +524,13 @@ def load_model(
             _quantize(quantization)
         elif quant_method == "modelopt":
             # NVIDIA ModelOpt.
-            algo = quantization_config["quantization"]["quant_algo"]
+            # hf_quant_config.json nests the settings, config.json does not.
+            settings = quantization_config.get("quantization", quantization_config)
+            algo = settings["quant_algo"]
             if algo != "NVFP4":
                 raise ValueError(f"Unsupported modelopt quant_algo: {algo}")
             quantization = {
-                "group_size": quantization_config["quantization"].get("group_size", 16),
+                "group_size": settings.get("group_size", 16),
                 "bits": 4,
                 "mode": "nvfp4",
             }
@@ -608,9 +581,17 @@ def load_adapters(model: nn.Module, adapter_path: str) -> nn.Module:
     return _load_adapters(model, adapter_path)
 
 
-def load_tokenizer(model_path, tokenizer_config_extra=None, eos_token_ids=None):
+def load_tokenizer(
+    model_path,
+    tokenizer_config_extra=None,
+    eos_token_ids=None,
+    *,
+    config: dict[str, Any] | None = None,
+):
     """Load a huggingface tokenizer and try to infer the type of streaming
     detokenizer to use.
+
+    ``config`` is the model's configuration, by default the one in ``model_path``.
     """
     model_path = _download(
         model_path,
@@ -629,7 +610,28 @@ def load_tokenizer(model_path, tokenizer_config_extra=None, eos_token_ids=None):
         model_path,
         tokenizer_config_extra,
         eos_token_ids=eos_token_ids,
+        defaults=_tokenizer_defaults(model_path, config),
     )
+
+
+def _tokenizer_defaults(
+    model_path: Path, config: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """The TOKENIZER_DEFAULTS of a built-in model, if any.
+
+    ``config`` is the model's configuration, by default the one in ``model_path``.
+    """
+    try:
+        if config is None:
+            config = load_config(model_path)
+        name = models.model_package(config)
+    except (FileNotFoundError, KeyError):
+        return None
+
+    module = MODELS.builtin_module(name)
+    if module is None:
+        return None
+    return getattr(module, "TOKENIZER_DEFAULTS", None)
 
 
 def load(
@@ -684,7 +686,10 @@ def load(
         model = load_adapters(model, adapter_path)
         model.eval()
     tokenizer = load_tokenizer(
-        model_path, tokenizer_config, eos_token_ids=config.get("eos_token_id", None)
+        model_path,
+        tokenizer_config,
+        eos_token_ids=config.get("eos_token_id", None),
+        config=config,
     )
 
     if return_config:
@@ -785,6 +790,7 @@ def sharded_load(
         model_path,
         tokenizer_config or {"trust_remote_code": True},
         eos_token_ids=config.get("eos_token_id", None),
+        config=config,
     )
     model, _ = load_model(
         model_path, lazy=True, strict=False, trust_remote_code=trust_remote_code
@@ -1087,7 +1093,7 @@ def dequantize_model(model: nn.Module) -> nn.Module:
     Returns:
         nn.Module: The model with dequantized layers.
     """
-    from .models.switch_layers import QuantizedSwitchLinear, SwitchLinear
+    from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchLinear
 
     dequantize_layers = []
     for name, module in model.named_modules():
@@ -1103,14 +1109,30 @@ def dequantize_model(model: nn.Module) -> nn.Module:
             cls = SwitchLinear
         else:
             continue
-        weight = mx.dequantize(
-            module.weight,
-            module.scales,
-            module.biases,
-            module.group_size,
-            module.bits,
-            module.mode,
-        )
+        if (global_scale := module.get("global_scale")) is not None:
+            # dequantize takes one scalar nvfp4 tensor scale, so go per expert.
+            weight = mx.stack(
+                [
+                    mx.dequantize(
+                        module.weight[e],
+                        module.scales[e],
+                        group_size=module.group_size,
+                        bits=module.bits,
+                        mode=module.mode,
+                        global_scale=global_scale[e],
+                    )
+                    for e in range(global_scale.shape[0])
+                ]
+            )
+        else:
+            weight = mx.dequantize(
+                module.weight,
+                module.scales,
+                module.biases,
+                module.group_size,
+                module.bits,
+                module.mode,
+            )
         args = weight.shape[::-1]
         m = cls(*args, **kwargs)
         if bias:
@@ -1126,6 +1148,8 @@ def dequantize_model(model: nn.Module) -> nn.Module:
 def save_config(
     config: dict,
     config_path: Union[str, Path],
+    *,
+    keep_vision_config: bool = False,
 ) -> None:
     """Save the model configuration to the ``config_path``.
 
@@ -1134,10 +1158,13 @@ def save_config(
     Args:
         config (dict): The model configuration.
         config_path (Union[str, Path]): Model configuration file path.
+        keep_vision_config (bool): Keep ``vision_config``, for models that keep
+            their vision tower. Default: ``False``.
     """
     # Clean unused keys
     config.pop("_name_or_path", None)
-    config.pop("vision_config", None)
+    if not keep_vision_config:
+        config.pop("vision_config", None)
     if "quantization" in config:
         config["quantization_config"] = config["quantization"]
 
@@ -1166,8 +1193,14 @@ def save(
         hf_repo = None
 
     dst_path = Path(dst_path)
+    # Models with a vision tower need vision_config to load it again.
+    keep_vision_config = "vision_tower" in getattr(model, "model", {})
     save_model(dst_path, model, donate_model=donate_model)
-    save_config(config, config_path=dst_path / "config.json")
+    save_config(
+        config,
+        config_path=dst_path / "config.json",
+        keep_vision_config=keep_vision_config,
+    )
     tokenizer.save_pretrained(dst_path)
 
     for p in ["*.py", "generation_config.json"]:
