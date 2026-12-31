@@ -1,46 +1,27 @@
 # Copyright © 2026 Apple Inc.
 
-from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 import mlx.core as mx
-from mlx import nn
+import mlx.nn as nn
 
-from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
-from .rope_utils import initialize_rope
-from .switch_layers import SwitchGLU, swiglu
+from mlx_lm.layers.attention import scaled_dot_product_attention
+from mlx_lm.layers.common import swiglu
+from mlx_lm.layers.moe import SwitchGLU
+from mlx_lm.layers.rope import initialize_rope
+from mlx_lm.models.param2moe.config import ModelArgs
 
-
-@dataclass
-class ModelArgs(BaseModelArgs):
-    model_type: str = "param2moe"
-    vocab_size: int = 128000
-    hidden_size: int = 2048
-    num_attention_heads: int = 32
-    head_dim: Optional[int] = None
-    partial_rotary_factor: Optional[float] = None
-    num_key_value_heads: int = 8
-    rope_theta: int = 500000
-    rope_parameters: Dict = field(default_factory=dict)
-    max_position_embeddings: int = 32768
-    use_qkv_bias: bool = False
-    use_qk_norm: bool = True
-    rms_norm_eps: float = 1e-06
-    num_experts: Optional[int] = None
-    first_k_dense_replace: int = 1
-    intermediate_size: int = 9216
-    moe_intermediate_size: int = 2048
-    num_experts_per_tok: int = 6
-    n_group: int = 1
-    topk_group: int = 1
-    routed_scaling_factor: float = 2.5
-    norm_topk_prob: bool = True
-    num_shared_experts: Optional[int] = None
-    num_hidden_layers: int = 21
-    moe_shared_expert_intermediate_size: int = 4096
+__all__ = [
+    "Attention",
+    "MLP",
+    "group_expert_select",
+    "Gate",
+    "SparseMoEBlock",
+    "DecoderLayer",
+]
 
 
-class Param2MoEAttention(nn.Module):
+class Attention(nn.Module):
 
     def __init__(self, config: ModelArgs):
         super().__init__()
@@ -142,7 +123,7 @@ class Param2MoEAttention(nn.Module):
         return self.dense(outputs)
 
 
-class Param2MoEMLP(nn.Module):
+class MLP(nn.Module):
 
     def __init__(self, config: ModelArgs, intermediate_size: Optional[int] = None):
         super().__init__()
@@ -200,7 +181,7 @@ def group_expert_select(
     return inds, scores
 
 
-class Param2MoEGate(nn.Module):
+class Gate(nn.Module):
 
     def __init__(self, config: ModelArgs):
         super().__init__()
@@ -227,7 +208,7 @@ class Param2MoEGate(nn.Module):
         )
 
 
-class Param2MoESparseMoEBlock(nn.Module):
+class SparseMoEBlock(nn.Module):
 
     def __init__(self, config: ModelArgs):
         super().__init__()
@@ -243,10 +224,10 @@ class Param2MoESparseMoEBlock(nn.Module):
             num_experts=self.num_experts,
             bias=False,
         )
-        self.gate = Param2MoEGate(config=config)
+        self.gate = Gate(config=config)
         self.num_shared_experts = config.num_shared_experts
         if self.num_shared_experts is not None:
-            self.shared_experts = Param2MoEMLP(
+            self.shared_experts = MLP(
                 config=config,
                 intermediate_size=config.moe_shared_expert_intermediate_size,
             )
@@ -266,7 +247,7 @@ class Param2MoESparseMoEBlock(nn.Module):
         return expert_outputs
 
 
-class Param2MoEDecoderLayer(nn.Module):
+class DecoderLayer(nn.Module):
 
     def __init__(self, config: ModelArgs, layer_idx: int):
         super().__init__()
@@ -274,11 +255,11 @@ class Param2MoEDecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
 
-        self.attention = Param2MoEAttention(config=config)
+        self.attention = Attention(config=config)
         if config.num_experts is not None and layer_idx >= config.first_k_dense_replace:
-            self.mlp = Param2MoESparseMoEBlock(config=config)
+            self.mlp = SparseMoEBlock(config=config)
         else:
-            self.mlp = Param2MoEMLP(config=config)
+            self.mlp = MLP(config=config)
 
         self.input_layernorm = nn.RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -302,77 +283,3 @@ class Param2MoEDecoderLayer(nn.Module):
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
         return hidden_states
-
-
-class Param2MoEModel(nn.Module):
-
-    def __init__(self, config: ModelArgs):
-        super().__init__()
-
-        self.vocab_size = config.vocab_size
-        self.hidden_size = config.hidden_size
-        self.rms_norm_eps = config.rms_norm_eps
-
-        self.word_embeddings = nn.Embedding(self.vocab_size, self.hidden_size)
-        self.layers = [
-            Param2MoEDecoderLayer(config=config, layer_idx=idx)
-            for idx in range(config.num_hidden_layers)
-        ]
-        self.norm = nn.RMSNorm(self.hidden_size, self.rms_norm_eps)
-
-    def __call__(
-        self, hidden_states: mx.array, cache: Optional[Any] = None
-    ) -> mx.array:
-
-        hidden_states = self.word_embeddings(hidden_states)
-
-        if cache is None:
-            cache = [None] * len(self.layers)
-
-        mask = create_attention_mask(hidden_states, cache[0])
-
-        for c, block in zip(cache, self.layers):
-            hidden_states = block(hidden_states=hidden_states, cache=c, mask=mask)
-
-        return self.norm(hidden_states)
-
-
-class Model(nn.Module):
-
-    def __init__(self, config: ModelArgs):
-        super().__init__()
-        self.args = config
-        self.model_type = config.model_type
-        self.model = Param2MoEModel(config=config)
-
-    def __call__(
-        self, hidden_states: mx.array, cache: Optional[Any] = None
-    ) -> mx.array:
-
-        hidden_states = self.model(hidden_states=hidden_states, cache=cache)
-        return self.model.word_embeddings.as_linear(hidden_states)
-
-    def sanitize(self, weights):
-        for layer_idx in range(self.args.num_hidden_layers):
-
-            if layer_idx < self.args.first_k_dense_replace:
-                continue
-
-            prefix = f"model.layers.{layer_idx}.mlp.experts"
-
-            for name in ["gate_proj", "up_proj", "down_proj"]:
-                key = f"{prefix}.0.{name}.weight"
-                if key not in weights:
-                    continue
-
-                expert_weights = [
-                    weights.pop(f"{prefix}.{expert_idx}.{name}.weight")
-                    for expert_idx in range(self.args.num_experts)
-                ]
-                weights[f"{prefix}.{name}.weight"] = mx.stack(expert_weights)
-
-        return weights
-
-    @property
-    def layers(self):
-        return self.model.layers
